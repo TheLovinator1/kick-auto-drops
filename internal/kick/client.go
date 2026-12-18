@@ -55,7 +55,7 @@ func newUTLSConn(ctx context.Context, network, addr string, dialer *net.Dialer) 
 		return nil, fmt.Errorf("get chrome spec: %w", err)
 	}
 
-	// Chrome normally advertises "h2" + "http/1.1" via ALPN — but servers
+	// Chrome normally advertises "h2" + "http/1.1" via ALPN - but servers
 	// pick h2, and Go's http.Transport with custom DialTLSContext doesn't
 	// auto-upgrade to HTTP/2, causing "malformed HTTP response".  We strip
 	// h2 from ALPN and remove the ApplicationSettingsExtension entirely.

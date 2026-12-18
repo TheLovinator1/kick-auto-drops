@@ -19,7 +19,7 @@ const (
 
 // Layout styles
 var (
-	// App wrapper — single RoundedBorder around the entire TUI
+	// App wrapper - single RoundedBorder around the entire TUI
 	AppStyle = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(lipgloss.Color(colorAccent))
@@ -33,10 +33,10 @@ var (
 	HeaderSubStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color(colorSubtext))
 
-	// Log panel — no border, just text foreground
+	// Log panel - no border, just text foreground
 	LogPanelStyle = lipgloss.NewStyle()
 
-	// Tree panel — no border
+	// Tree panel - no border
 	TreePanelStyle = lipgloss.NewStyle()
 
 	TreeGameStyle = lipgloss.NewStyle().
@@ -61,7 +61,7 @@ var (
 				Foreground(lipgloss.Color(colorWarning)).
 				Bold(true)
 
-	// Status bar / footer — no border
+	// Status bar / footer - no border
 	FooterStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color(colorSubtext))
 

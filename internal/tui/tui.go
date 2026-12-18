@@ -17,6 +17,10 @@ import (
 	"kickautodrops/internal/drops"
 )
 
+// ContactLine is shown in the app when something goes wrong so users know how
+// to report the issue.
+const ContactLine = "💬 Need help? Discord: https://discord.com/users/126462229892694018 | Email: tlovinator@gmail.com"
+
 // Model is the main TUI state.
 type Model struct {
 	// Log panel
@@ -171,6 +175,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case ErrorMsg:
 		m.logLines = append(m.logLines, fmt.Sprintf("❌ Error: %v", msg.Err))
+		m.logLines = append(m.logLines, ContactLine)
 		m.refreshLogContent()
 		return m, m.listenForLogs()
 
@@ -262,7 +267,7 @@ func (m Model) View() string {
 	}
 	target := m.activeDropLabel
 	if target == "" {
-		target = "—"
+		target = "-"
 	}
 	footerText := fmt.Sprintf("⏱ %s  │  👤 %s  │  📡 %s  │  🎯 %s  │  Ctrl+S save logs",
 		timerStr, m.currentStreamer, m.statusText,

@@ -1,3 +1,6 @@
+> [!WARNING]
+> This repository was 100% created by an LLM, so it is slop. Use it at your own risk.
+
 # KickAutoDrops
 
 ![Screenshot of the KickAutoDrops TUI application. The screen is split into two panels: a scrolling log on the left and a reward tree on the right. Log entries show the application pinging, handshaking with channel 74469958, making API GET requests to kick.com, and updating watch progress for streamer spoonkid (from 46.0 to 45.0 minutes remaining, a decrease of 1.0 minute watched). It also reports spoonkid is LIVE playing game 13, and that rewards like Kick + Rust Wallpaper Pattern have progress 1.0 and are already claimed. The right-side reward tree lists campaign rewards with their claim status: Kick + Rust Wallpaper Pack (no status shown), Kick + Rust Wallpaper Logo [Claimed], Kick + Rust Wallpaper Pattern [Claimed], Team CoconutB + Winnie Backpack [Claimed], Team Erobb + Angelaoreo M249 [0%], Team Oilrats + Trausi Gloves [Claimed], Team Spoonkid + Throat Pickaxe [62%], Team Willjum + Sinks Crossbow [Claimed], and Team hJune + Frost AR [0%]. A footer bar shows the time 13:53:08 over 10:46:00, the streamer name spoonkid, the status Watching..., and the hint Ctrl+S save logs to disk. The overall tone is functional and technical, displaying the automated drop collection process in real time.](.github/workflows/20260612_160903.webp)
@@ -40,7 +43,7 @@ go build -o kickautodrops .
 ## Usage
 
 `-mode` selects which kind of drop campaign to farm. The streams themselves are
-picked automatically from the active campaigns — you don't choose a streamer.
+picked automatically from the active campaigns - you don't choose a streamer.
 
 ```bash
 # Farm streamer-specific campaigns: the app watches their listed streamers when they are live
@@ -76,12 +79,22 @@ app. Within the same priority, shorter drops are watched first.
 
 To find a game/category ID, browse <https://ttvdrops.lovinator.space/kick/games/>.
 
+## Contact
+
+If something breaks, contact me:
+
+- **Email**: [tlovinator@gmail.com](mailto:tlovinator@gmail.com)
+- **Discord**: [TheLovinator](https://discord.com/users/126462229892694018)
+
+When reporting a bug, press `Ctrl+S` in the app to save the logs and include
+them with your message.
+
 ## Long-running use
 
 The app keeps farming until you stop it with `Ctrl+C`. Every two minutes it:
 
 - refetches drop campaigns, so campaigns that go live later are picked up
-  automatically — no restart needed;
+  automatically - no restart needed;
 - re-reads `cookies.txt`, so you can replace an expired cookie export while the
   app is running;
 - syncs progress and claims completed rewards.

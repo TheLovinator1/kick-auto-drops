@@ -38,7 +38,7 @@ func Load(filePath string) (map[string]string, error) {
 		// domain  flag  path  secure  expiry  name  value
 		parts := strings.Split(line, "\t")
 		if len(parts) < 7 {
-			// Some exporters use spaces instead of tabs — try splitting on whitespace
+			// Some exporters use spaces instead of tabs - try splitting on whitespace
 			parts = strings.Fields(line)
 			if len(parts) < 7 {
 				continue

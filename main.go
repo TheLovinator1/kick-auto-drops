@@ -71,7 +71,7 @@ func main() {
 
 	// Run the TUI (blocks until quit)
 	if _, err := p.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n%s\n", err, tui.ContactLine)
 		os.Exit(1)
 	}
 }

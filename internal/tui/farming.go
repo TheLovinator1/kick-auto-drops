@@ -193,6 +193,10 @@ func RunFarming(
 			case logCh <- fmt.Sprintf("❌ Fatal error: %v", err):
 			default:
 			}
+			select {
+			case logCh <- ContactLine:
+			default:
+			}
 		}
 	}()
 }
@@ -208,6 +212,8 @@ func farmingLoop(
 ) error {
 
 	logCh <- "🚀 KickAutoDrops starting..."
+	logCh <- ""
+	logCh <- ContactLine
 	logCh <- ""
 	sendStatusUpdate("", "Starting...")
 
@@ -229,6 +235,7 @@ func farmingLoop(
 		logCh <- "  4. Place the exported cookies.txt next to the executable"
 		wd, _ := os.Getwd()
 		logCh <- fmt.Sprintf("     Expected path: %s/cookies.txt", wd)
+		logCh <- ContactLine
 		return fmt.Errorf("cookies.txt not found")
 	}
 	logCh <- fmt.Sprintf("📋 ✓ Loaded %d cookies", len(cookieMap))
