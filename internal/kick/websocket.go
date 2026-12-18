@@ -98,6 +98,20 @@ func (c *Client) messageLoop(
 	counter := 0
 	lastReport := time.Now()
 
+	// gorilla/websocket connections support one concurrent reader and one
+	// concurrent writer. Drain inbound frames in a separate goroutine so the
+	// write loop never calls ReadMessage (an error there is permanent, and a
+	// read deadline timeout would corrupt the connection).
+	readErrCh := make(chan error, 1)
+	go func() {
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				readErrCh <- err
+				return
+			}
+		}
+	}()
+
 	// Get stream info to find the livestream_id
 	streamInfo, err := c.GetStreamInfo(username)
 	if err != nil {
@@ -108,6 +122,8 @@ func (c *Client) messageLoop(
 		select {
 		case <-ctx.Done():
 			return false, nil
+		case err := <-readErrCh:
+			return false, fmt.Errorf("read message: %w", err)
 		default:
 		}
 
@@ -132,11 +148,6 @@ func (c *Client) messageLoop(
 				return false, fmt.Errorf("write handshake: %w", err)
 			}
 		}
-
-		// Drain inbound frames (timeouts are expected); their contents are
-		// not used for drop tracking.
-		ws.SetReadDeadline(time.Now().Add(2 * time.Second))
-		_, _, _ = ws.ReadMessage()
 
 		delay := 11 + rand.Intn(6) // 11-16 seconds
 
@@ -201,6 +212,9 @@ func (c *Client) messageLoop(
 		case <-ctx.Done():
 			timer.Stop()
 			return false, nil
+		case err := <-readErrCh:
+			timer.Stop()
+			return false, fmt.Errorf("read message: %w", err)
 		case <-timer.C:
 		}
 	}
