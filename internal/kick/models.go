@@ -1,5 +1,7 @@
 package kick
 
+import "time"
+
 // ---- Campaigns ----
 
 type CampaignsResponse struct {
@@ -13,6 +15,7 @@ type Campaign struct {
 	Category Category  `json:"category"`
 	Channels []Channel `json:"channels"`
 	Rewards  []Reward  `json:"rewards"`
+	EndsAt   time.Time `json:"ends_at"`
 }
 
 type Category struct {

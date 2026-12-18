@@ -51,10 +51,41 @@ picked automatically from the active campaigns — you don't choose a streamer.
 
 # Restrict farming to one game category (13 = Rust)
 ./kickautodrops -mode general -category 13
+
+# Prefer Rust, but farm other active campaigns when Rust has nothing watchable
+./kickautodrops -mode general -priority 13
+
+# Ordered preference: Rust first, then game 42, then everything else
+./kickautodrops -mode general -priority 13,42
 ```
 
 `-category` is optional. When omitted (the default), the category is taken from
 each active drop campaign, so category-wide drops keep working even when the
 default Rust campaign is not running.
 
+`-priority` is optional and takes a comma-separated list of game/category IDs.
+Prioritized games are checked first: if one has an active campaign with
+watchable streams, it is farmed instead of lower-priority games. If nothing in
+a prioritized game is farmable right now, the app keeps farming other drops
+and retries the prioritized game on the next pass. In `-mode streamer`,
+streamers from prioritized games are watched first.
+
+Drops that cannot be finished before their campaign ends are skipped, so a
+30-hour drop in a campaign with only a few hours left no longer blocks the
+app. Within the same priority, shorter drops are watched first.
+
 To find a game/category ID, browse <https://ttvdrops.lovinator.space/kick/games/>.
+
+## Long-running use
+
+The app keeps farming until you stop it with `Ctrl+C`. Every two minutes it:
+
+- refetches drop campaigns, so campaigns that go live later are picked up
+  automatically — no restart needed;
+- re-reads `cookies.txt`, so you can replace an expired cookie export while the
+  app is running;
+- syncs progress and claims completed rewards.
+
+Campaigns that end disappear from the drop tree. In `-mode streamer`, when
+there is nothing to watch the app farms general drops and returns to
+streamer-specific drops as soon as new ones appear.

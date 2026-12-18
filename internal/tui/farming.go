@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -20,6 +23,149 @@ import (
 // programRef holds a reference to the running bubbletea program,
 // set by RunFarming so the farming loop can send messages to the TUI.
 var programRef *tea.Program
+
+const (
+	// refreshInterval controls how often a long-running session checks for new
+	// campaigns, re-reads cookies.txt and syncs progress from Kick.
+	refreshInterval = 2 * time.Minute
+	cookieFile      = "cookies.txt"
+)
+
+// cookieStore holds the cookies currently in use. A long-running session can
+// pick up a refreshed cookies.txt without restarting.
+type cookieStore struct {
+	mu     sync.RWMutex
+	path   string
+	values map[string]string
+}
+
+func newCookieStore(values map[string]string) *cookieStore {
+	return &cookieStore{path: cookieFile, values: values}
+}
+
+func (s *cookieStore) get() map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.values
+}
+
+// reload reads cookies.txt and swaps the cookies in when session_token has
+// changed. It reports whether new cookies were loaded.
+func (s *cookieStore) reload() (bool, error) {
+	values, err := cookies.Load(s.path)
+	if err != nil {
+		return false, err
+	}
+	if values["session_token"] == "" {
+		return false, fmt.Errorf("no session_token in %s", s.path)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if values["session_token"] == s.values["session_token"] {
+		return false, nil
+	}
+	s.values = values
+	return true, nil
+}
+
+// ParsePriority parses the -priority flag: a comma-separated list of game
+// category IDs. Duplicates keep their first position; empty entries are
+// ignored.
+func ParsePriority(s string) ([]int, error) {
+	var ids []int
+	seen := make(map[int]bool)
+
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		id, err := strconv.Atoi(part)
+		if err != nil || id <= 0 {
+			return nil, fmt.Errorf("%q is not a positive category ID", part)
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+
+	return ids, nil
+}
+
+func priorityRank(priority []int) map[int]int {
+	rank := make(map[int]int, len(priority))
+	for i, id := range priority {
+		if _, exists := rank[id]; !exists {
+			rank[id] = i
+		}
+	}
+	return rank
+}
+
+// rankOf gives unlisted categories a rank after every listed one so they keep
+// their original relative order at the end.
+func rankOf(rank map[int]int, id int) int {
+	if r, ok := rank[id]; ok {
+		return r
+	}
+	return len(rank)
+}
+
+// prioritizeCategories orders categories by the priority list without
+// removing any of them.
+func prioritizeCategories(categories, priority []int) []int {
+	if len(priority) == 0 {
+		return categories
+	}
+	rank := priorityRank(priority)
+	out := append([]int(nil), categories...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return rankOf(rank, out[i]) < rankOf(rank, out[j])
+	})
+	return out
+}
+
+// prioritizeStreamerTargets orders streamer targets by their campaign's
+// category priority, leaving unprioritized targets in their original order.
+func prioritizeStreamerTargets(targets []drops.StreamerTarget, priority []int) []drops.StreamerTarget {
+	if len(priority) == 0 {
+		return targets
+	}
+	rank := priorityRank(priority)
+	out := append([]drops.StreamerTarget(nil), targets...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return rankOf(rank, out[i].CategoryID) < rankOf(rank, out[j].CategoryID)
+	})
+	return out
+}
+
+// orderStreamerTargets watches shorter drops first so a single long drop
+// cannot block quicker ones. Category priority still takes precedence.
+func orderStreamerTargets(targets []drops.StreamerTarget, priority []int) []drops.StreamerTarget {
+	out := append([]drops.StreamerTarget(nil), targets...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].RequiredSeconds < out[j].RequiredSeconds
+	})
+	return prioritizeStreamerTargets(out, priority)
+}
+
+// orderGeneralCategories farms categories with the least remaining watch
+// time first, while still honoring -priority. Categories whose drops cannot
+// finish before their campaign ends are already excluded by the manager.
+func orderGeneralCategories(categories []int, remaining func(int) int, priority []int) []int {
+	out := append([]int(nil), categories...)
+	remainingByCategory := make(map[int]int, len(out))
+	for _, id := range out {
+		remainingByCategory[id] = remaining(id)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return remainingByCategory[out[i]] < remainingByCategory[out[j]]
+	})
+	return prioritizeCategories(out, priority)
+}
 
 // FarmingMode represents the type of drop farming to do.
 type FarmingMode int
@@ -38,10 +184,11 @@ func RunFarming(
 	program *tea.Program,
 	mode FarmingMode,
 	categoryID int,
+	priority []int,
 ) {
 	programRef = program
 	go func() {
-		if err := farmingLoop(ctx, client, logCh, mode, categoryID); err != nil {
+		if err := farmingLoop(ctx, client, logCh, mode, categoryID, priority); err != nil {
 			select {
 			case logCh <- fmt.Sprintf("❌ Fatal error: %v", err):
 			default:
@@ -57,6 +204,7 @@ func farmingLoop(
 	logCh chan string,
 	mode FarmingMode,
 	categoryID int,
+	priority []int,
 ) error {
 
 	logCh <- "🚀 KickAutoDrops starting..."
@@ -84,33 +232,34 @@ func farmingLoop(
 		return fmt.Errorf("cookies.txt not found")
 	}
 	logCh <- fmt.Sprintf("📋 ✓ Loaded %d cookies", len(cookieMap))
+	store := newCookieStore(cookieMap)
 
-	// ---- Step 2: Fetch campaigns ----
+	// ---- Step 2: Fetch campaigns (retry instead of dying on a hiccup) ----
 	logCh <- ""
 	logCh <- "📡 Fetching drop campaigns..."
-	campaigns, err := client.GetAllCampaigns()
-	if err != nil {
-		return fmt.Errorf("get campaigns: %w", err)
+	var campaigns *kick.CampaignsResponse
+	for {
+		campaigns, err = client.GetAllCampaigns()
+		if err == nil {
+			break
+		}
+		logCh <- fmt.Sprintf("⚠ Could not fetch campaigns (%v), retrying in 30s...", err)
+		if !sleepOrDone(ctx, 30*time.Second) {
+			return ctx.Err()
+		}
 	}
 	logCh <- fmt.Sprintf("📡 ✓ Got %d campaigns", len(campaigns.Data))
+	if len(priority) > 0 {
+		logCh <- fmt.Sprintf("🎯 Priority games: %v", priority)
+	}
 
 	// ---- Step 3: Create manager ----
 	mgr := drops.NewManager(campaigns)
 
-	// Build category name map from campaigns response
-	categoryNames := make(map[int]string)
-	for _, c := range campaigns.Data {
-		if c.Category.ID != 0 {
-			if name := c.Category.Name; name != "" {
-				categoryNames[c.Category.ID] = name
-			}
-		}
-	}
-
 	// ---- Step 4: Sync/claim initial state (using cached cookies) ----
 	logCh <- ""
 	logCh <- "🔄 Checking claim status..."
-	if err := syncWithCookies(client, mgr, cookieMap); err != nil {
+	if err := syncWithCookies(client, mgr, store.get()); err != nil {
 		logCh <- fmt.Sprintf("⚠ Sync warning: %v", err)
 	} else {
 		logCh <- "🔄 ✓ Claim check complete"
@@ -118,36 +267,90 @@ func farmingLoop(
 
 	// ---- Step 5: Build and send initial tree ----
 	sendRemainingTime(mgr)
-	tree := buildTreeFromManager(campaigns, mgr, categoryNames)
-	sendTreeUpdate(logCh, tree)
+	sendTreeUpdate(logCh, buildTreeFromManager(mgr))
 
-	// ---- Step 6: Start periodic tree refresh (every 120s, no disk I/O) ----
-	go func() {
-		ticker := time.NewTicker(120 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if err := syncWithCookies(client, mgr, cookieMap); err == nil {
-					sendRemainingTime(mgr)
-					tree := buildTreeFromManager(campaigns, mgr, categoryNames)
-					sendTreeUpdate(logCh, tree)
-				}
-			}
-		}
-	}()
+	// ---- Step 6: Keep progress, campaigns and cookies fresh ----
+	go refreshLoop(ctx, client, mgr, store, logCh, campaigns)
 
 	// ---- Step 7: Run the farming loop based on mode ----
 	switch mode {
 	case ModeStreamer:
-		return runStreamerMode(ctx, client, mgr, logCh, cookieMap, categoryID, categoryNames)
+		return runStreamerMode(ctx, client, mgr, logCh, store, categoryID, priority)
 	case ModeGeneral:
-		return runGeneralMode(ctx, client, mgr, logCh, cookieMap, categoryID, categoryNames)
+		return runGeneralMode(ctx, client, mgr, logCh, store, categoryID, priority, nil)
 	default:
-		return runGeneralMode(ctx, client, mgr, logCh, cookieMap, categoryID, categoryNames)
+		return runGeneralMode(ctx, client, mgr, logCh, store, categoryID, priority, nil)
 	}
+}
+
+// refreshLoop keeps a long-running session up to date: it re-reads cookies,
+// refetches campaigns and syncs progress every two minutes. Campaigns that go
+// live later are added to the manager and picked up by the farming loops.
+func refreshLoop(
+	ctx context.Context,
+	client *kick.Client,
+	mgr *drops.Manager,
+	store *cookieStore,
+	logCh chan<- string,
+	initial *kick.CampaignsResponse,
+) {
+	knownCampaigns := make(map[string]bool, len(initial.Data))
+	for _, c := range initial.Data {
+		knownCampaigns[c.ID] = true
+	}
+
+	ticker := time.NewTicker(refreshInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			reloaded, err := store.reload()
+			switch {
+			case err != nil:
+				logCh <- fmt.Sprintf("⚠ Could not reload cookies.txt: %v", err)
+			case reloaded:
+				logCh <- "🍪 Cookies reloaded from disk"
+			}
+
+			fresh, err := client.GetAllCampaigns()
+			if err != nil {
+				logCh <- fmt.Sprintf("⚠ Could not refresh campaigns (%v), retrying next check...", err)
+			} else {
+				var newNames []string
+				for _, c := range fresh.Data {
+					if c.Status == "expired" || knownCampaigns[c.ID] {
+						continue
+					}
+					knownCampaigns[c.ID] = true
+					newNames = append(newNames, c.Name)
+				}
+
+				added, removed := mgr.UpdateFromCampaigns(fresh)
+				if len(newNames) > 0 {
+					logCh <- fmt.Sprintf("🆕 New campaign(s): %s", strings.Join(newNames, ", "))
+				}
+				if added > 0 || removed > 0 {
+					logCh <- fmt.Sprintf("📡 Campaigns refreshed: +%d rewards, -%d ended", added, removed)
+				}
+			}
+
+			syncAndRedraw(client, mgr, store, logCh)
+		}
+	}
+}
+
+// syncAndRedraw fetches server progress (and claims completed rewards), then
+// refreshes the timer and the drop tree.
+func syncAndRedraw(client *kick.Client, mgr *drops.Manager, store *cookieStore, logCh chan<- string) {
+	if err := syncWithCookies(client, mgr, store.get()); err != nil {
+		logCh <- fmt.Sprintf("⚠ Sync warning: %v", err)
+		return
+	}
+	sendRemainingTime(mgr)
+	sendTreeUpdate(logCh, buildTreeFromManager(mgr))
 }
 
 // runStreamerMode watches specific streamers from campaigns.
@@ -156,9 +359,9 @@ func runStreamerMode(
 	client *kick.Client,
 	mgr *drops.Manager,
 	logCh chan string,
-	cookieMap map[string]string,
+	store *cookieStore,
 	categoryID int,
-	categoryNames map[int]string,
+	priority []int,
 ) error {
 	for {
 		select {
@@ -167,10 +370,16 @@ func runStreamerMode(
 		default:
 		}
 
-		targets := mgr.CollectUsernames()
+		targets := orderStreamerTargets(mgr.CollectUsernames(), priority)
 		if len(targets) == 0 {
-			logCh <- "✅ All streamer drops completed! Falling back to general drops..."
-			return runGeneralMode(ctx, client, mgr, logCh, cookieMap, categoryID, categoryNames)
+			logCh <- "✅ No streamer drops available, farming general drops until new campaigns appear..."
+			err := runGeneralMode(ctx, client, mgr, logCh, store, categoryID, priority, func() bool {
+				return len(mgr.CollectUsernames()) > 0
+			})
+			if err != nil {
+				return err
+			}
+			continue
 		}
 
 		for _, target := range targets {
@@ -224,15 +433,16 @@ func runStreamerMode(
 			sendActiveDrop(mgr, false, targetCategory, target.Username, "")
 
 			// Rebuild tree with watching status
-			tree := buildTreeFromManager(nil, mgr, categoryNames)
-			sendTreeUpdate(logCh, tree)
+			sendTreeUpdate(logCh, buildTreeFromManager(mgr))
 
-			earlyEnd, err := viewer.RunWithTimer(ctx, client, mgr, target.Username, targetCategory, false, watchDuration, cookieMap)
+			earlyEnd, err := viewer.RunWithTimer(ctx, client, mgr, target.Username, targetCategory, false, watchDuration, store.get())
 			if err != nil {
 				logCh <- fmt.Sprintf("❌ Error watching %s: %v", target.Username, err)
 				sendStatusUpdate("", "Error")
 				clearActiveDrop()
-				time.Sleep(10 * time.Second)
+				if !sleepOrDone(ctx, 10*time.Second) {
+					return ctx.Err()
+				}
 				continue
 			}
 
@@ -240,7 +450,9 @@ func runStreamerMode(
 				logCh <- fmt.Sprintf("⚠ %s stream ended early, finding next...", target.Username)
 				sendStatusUpdate("", "Stream ended early")
 				clearActiveDrop()
-				time.Sleep(5 * time.Second)
+				if !sleepOrDone(ctx, 5*time.Second) {
+					return ctx.Err()
+				}
 				break // re-collect usernames
 			}
 
@@ -249,36 +461,44 @@ func runStreamerMode(
 			clearActiveDrop()
 
 			// Sync progress (no disk I/O, uses cached cookies)
-			if err := syncWithCookies(client, mgr, cookieMap); err != nil {
+			if err := syncWithCookies(client, mgr, store.get()); err != nil {
 				logCh <- fmt.Sprintf("⚠ Sync warning: %v", err)
 			}
 			sendRemainingTime(mgr)
 
 			// Rebuild tree
-			tree = buildTreeFromManager(nil, mgr, categoryNames)
-			sendTreeUpdate(logCh, tree)
+			sendTreeUpdate(logCh, buildTreeFromManager(mgr))
 		}
 
 		// Wait before checking again
 		logCh <- "⏳ Waiting 30s before next check..."
 		sendStatusUpdate("", "Waiting 30s...")
-		time.Sleep(30 * time.Second)
+		if !sleepOrDone(ctx, 30*time.Second) {
+			return ctx.Err()
+		}
 	}
 }
 
 // runGeneralMode watches random streamers in every category that still has
 // unclaimed category-wide (type 2) rewards. The category comes from the
 // campaign itself; -category is only an optional filter (0 = all categories).
+// If shouldStop is set, the loop returns when streamer work becomes available
+// again so a new streamer campaign can take over from the general fallback.
 func runGeneralMode(
 	ctx context.Context,
 	client *kick.Client,
 	mgr *drops.Manager,
 	logCh chan string,
-	cookieMap map[string]string,
+	store *cookieStore,
 	categoryID int,
-	categoryNames map[int]string,
+	priority []int,
+	shouldStop func() bool,
 ) error {
 	for {
+		if shouldStop != nil && shouldStop() {
+			return nil
+		}
+
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -295,6 +515,7 @@ func runGeneralMode(
 			}
 			categories = filtered
 		}
+		categories = orderGeneralCategories(categories, mgr.GeneralRemainingSeconds, priority)
 
 		if len(categories) == 0 {
 			if categoryID != 0 {
@@ -316,6 +537,9 @@ func runGeneralMode(
 				return ctx.Err()
 			default:
 			}
+			if shouldStop != nil && shouldStop() {
+				return nil
+			}
 
 			// One watched stream advances every general reward in the
 			// category, so wait for the reward that needs the most time.
@@ -324,10 +548,7 @@ func runGeneralMode(
 				continue
 			}
 
-			categoryName := categoryNames[category]
-			if categoryName == "" {
-				categoryName = fmt.Sprintf("category %d", category)
-			}
+			categoryName := categoryNameFor(mgr, category)
 
 			stream, err := client.GetRandomStreamFromCategory(category, 10)
 			if err != nil {
@@ -345,9 +566,9 @@ func runGeneralMode(
 			logCh <- fmt.Sprintf("⏱ Watching %s for %v (general drops in %s)...", username, watchDuration, categoryName)
 			sendStatusUpdate(username, "Watching general drops...")
 			sendActiveDrop(mgr, true, category, username, categoryName)
-			sendTreeUpdate(logCh, buildTreeFromManager(nil, mgr, categoryNames))
+			sendTreeUpdate(logCh, buildTreeFromManager(mgr))
 
-			earlyEnd, err := viewer.RunWithTimer(ctx, client, mgr, username, category, true, watchDuration, cookieMap)
+			earlyEnd, err := viewer.RunWithTimer(ctx, client, mgr, username, category, true, watchDuration, store.get())
 			if err != nil {
 				logCh <- fmt.Sprintf("❌ Error watching %s: %v", username, err)
 				sendStatusUpdate("", "Error")
@@ -372,11 +593,11 @@ func runGeneralMode(
 			sendStatusUpdate("", "Syncing...")
 			clearActiveDrop()
 
-			if err := syncWithCookies(client, mgr, cookieMap); err != nil {
+			if err := syncWithCookies(client, mgr, store.get()); err != nil {
 				logCh <- fmt.Sprintf("⚠ Sync warning: %v", err)
 			}
 			sendRemainingTime(mgr)
-			sendTreeUpdate(logCh, buildTreeFromManager(nil, mgr, categoryNames))
+			sendTreeUpdate(logCh, buildTreeFromManager(mgr))
 		}
 
 		if !sleepOrDone(ctx, 5*time.Second) {
@@ -396,6 +617,17 @@ func sleepOrDone(ctx context.Context, d time.Duration) bool {
 	case <-timer.C:
 		return true
 	}
+}
+
+// categoryNameFor returns the campaign category name for a category ID. It
+// reads from the manager so newly refreshed campaigns get a proper name too.
+func categoryNameFor(mgr *drops.Manager, categoryID int) string {
+	for _, r := range mgr.GetRewards() {
+		if r.CategoryID == categoryID && r.CategoryName != "" {
+			return r.CategoryName
+		}
+	}
+	return fmt.Sprintf("category %d", categoryID)
 }
 
 // sendTreeUpdate sends a tree update to the TUI via the program reference.
@@ -496,11 +728,7 @@ func syncWithCookies(client *kick.Client, mgr *drops.Manager, cookies map[string
 }
 
 // buildTreeFromManager builds the tree structure from the manager's live state.
-func buildTreeFromManager(
-	_ *kick.CampaignsResponse,
-	mgr *drops.Manager,
-	_ map[int]string,
-) []*TreeNode {
+func buildTreeFromManager(mgr *drops.Manager) []*TreeNode {
 	rewards := mgr.GetRewards()
 	if len(rewards) == 0 {
 		return nil
@@ -531,6 +759,8 @@ func buildTreeFromManager(
 			Claimed:        r.Claimed,
 			CategoryID:     r.CategoryID,
 			CategoryName:   catName,
+			Type:           r.Type,
+			EndsAt:         r.EndsAt,
 		}
 		allRewards = append(allRewards, ri)
 	}

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,6 +12,9 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+
+	"kickautodrops/internal/drops"
 )
 
 // Model is the main TUI state.
@@ -118,7 +122,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		m.logViewport.Width = logInnerW
 		m.logViewport.Height = contentH
-		m.logViewport.GotoBottom()
+		m.refreshLogContent()
 
 		return m, nil
 
@@ -129,8 +133,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(m.logLines) > 1000 {
 			m.logLines = m.logLines[len(m.logLines)-1000:]
 		}
-		m.logViewport.SetContent(strings.Join(m.logLines, "\n"))
-		m.logViewport.GotoBottom()
+		m.refreshLogContent()
 		// Re-queue the log listener
 		return m, m.listenForLogs()
 
@@ -168,8 +171,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case ErrorMsg:
 		m.logLines = append(m.logLines, fmt.Sprintf("❌ Error: %v", msg.Err))
-		m.logViewport.SetContent(strings.Join(m.logLines, "\n"))
-		m.logViewport.GotoBottom()
+		m.refreshLogContent()
 		return m, m.listenForLogs()
 
 	case tea.KeyMsg:
@@ -180,8 +182,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+s":
 			saved := saveLogs(m.logLines)
 			m.logLines = append(m.logLines, saved)
-			m.logViewport.SetContent(strings.Join(m.logLines, "\n"))
-			m.logViewport.GotoBottom()
+			m.refreshLogContent()
 		case "up":
 			m.logViewport.LineUp(1)
 		case "down":
@@ -273,6 +274,26 @@ func (m Model) View() string {
 	return AppStyle.Render(body)
 }
 
+// refreshLogContent wraps the saved log lines to the current viewport width so
+// long lines are readable instead of being clipped at the panel edge.
+func (m *Model) refreshLogContent() {
+	if !m.logReady {
+		return
+	}
+	m.logViewport.SetContent(wrapLogContent(m.logLines, m.logViewport.Width))
+	m.logViewport.GotoBottom()
+}
+
+// wrapLogContent joins log lines and word-wraps them to width columns. The
+// original lines in m.logLines stay intact for saving logs to disk.
+func wrapLogContent(lines []string, width int) string {
+	content := strings.Join(lines, "\n")
+	if width <= 0 {
+		return content
+	}
+	return ansi.Wrap(content, width, " ")
+}
+
 // ---- Helpers ----
 
 // saveLogs writes all log lines to a timestamped file and returns a status message.
@@ -334,11 +355,19 @@ func renderNode(b *strings.Builder, node *TreeNode, prefix string, isLast bool, 
 
 	switch node.Depth {
 	case 0: // Game level
-		label := lipgloss.NewStyle().Width(maxWidth - len(prefix) - 4).Render(node.Label)
-		line = fmt.Sprintf("%s%s%s", prefix, connector, TreeGameStyle.Render(fmt.Sprintf("%s %s", icon, label)))
+		text := labelWithInfo(node)
+		avail := maxWidth - len([]rune(prefix)) - 4
+		if avail > 0 {
+			text = truncateRunes(text, avail)
+		}
+		line = fmt.Sprintf("%s%s%s", prefix, connector, TreeGameStyle.Render(fmt.Sprintf("%s %s", icon, text)))
 	case 1: // Campaign level
-		label := lipgloss.NewStyle().Width(maxWidth - len(prefix) - 4).Render(node.Label)
-		line = fmt.Sprintf("%s%s%s", prefix, connector, TreeCampaignStyle.Render(fmt.Sprintf("%s %s", icon, label)))
+		text := labelWithInfo(node)
+		avail := maxWidth - len([]rune(prefix)) - 4
+		if avail > 0 {
+			text = truncateRunes(text, avail)
+		}
+		line = fmt.Sprintf("%s%s%s", prefix, connector, TreeCampaignStyle.Render(fmt.Sprintf("%s %s", icon, text)))
 	case 2: // Reward level
 		statusIcon := "○"
 		statusStyle := TreeRewardProgressStyle
@@ -377,7 +406,33 @@ func truncateRunes(s string, max int) string {
 	return string(runes[:max-1]) + "…"
 }
 
-// formatDuration formats a duration as MM:SS.
+// labelWithInfo returns the node label with its time/status suffix, e.g.
+// "Rustmas 2026 (6h)" or "Fortnite (done)".
+func labelWithInfo(node *TreeNode) string {
+	if node.Info == "" {
+		return node.Label
+	}
+	return fmt.Sprintf("%s (%s)", node.Label, node.Info)
+}
+
+// formatWatchMinutes formats a remaining watch time compactly for the tree.
+func formatWatchMinutes(minutes float64) string {
+	total := int(math.Round(minutes))
+	if total <= 0 {
+		return "0m"
+	}
+	h := total / 60
+	m := total % 60
+	if h > 0 && m > 0 {
+		return fmt.Sprintf("%dh %dm", h, m)
+	}
+	if h > 0 {
+		return fmt.Sprintf("%dh", h)
+	}
+	return fmt.Sprintf("%dm", m)
+}
+
+// formatDuration formats a duration as MM:SS or H:MM:SS.
 func formatDuration(d time.Duration) string {
 	d = d.Round(time.Second)
 	h := int(d.Hours())
@@ -442,6 +497,7 @@ func BuildTreeFromRewards(
 	})
 
 	var roots []*TreeNode
+	now := time.Now()
 
 	for _, catID := range catIDs {
 		campaigns := catGroups[catID]
@@ -454,6 +510,11 @@ func BuildTreeFromRewards(
 		sort.Slice(campaigns, func(i, j int) bool {
 			return campaigns[i].Name < campaigns[j].Name
 		})
+
+		var gameGeneralMax float64
+		var gameStreamerSum float64
+		gameHasUnclaimed := false
+		gameHasFeasible := false
 
 		gameNode := &TreeNode{
 			Label:    catName,
@@ -468,9 +529,53 @@ func BuildTreeFromRewards(
 				return camp.Items[i].Name < camp.Items[j].Name
 			})
 
+			var campRemaining, campRequired float64
+			campHasUnclaimed := false
+			campHasFeasible := false
+			for _, r := range camp.Items {
+				if r.Claimed || r.RemainingUnits <= 0 {
+					continue
+				}
+				campHasUnclaimed = true
+				if r.RemainingUnits > campRequired {
+					campRequired = r.RemainingUnits
+				}
+				if drops.CanFinishBeforeEnd(r.RemainingUnits, r.EndsAt, now) {
+					campHasFeasible = true
+					if r.RemainingUnits > campRemaining {
+						campRemaining = r.RemainingUnits
+					}
+				}
+			}
+
+			if campHasUnclaimed {
+				gameHasUnclaimed = true
+			}
+			if campHasFeasible {
+				gameHasFeasible = true
+				if len(camp.Items) > 0 && camp.Items[0].Type == 1 {
+					// Streamer-specific campaigns are watched one streamer at a time.
+					gameStreamerSum += campRemaining
+				} else if campRemaining > gameGeneralMax {
+					// Category-wide rewards in the same game progress together.
+					gameGeneralMax = campRemaining
+				}
+			}
+
+			campInfo := "done"
+			switch {
+			case !campHasUnclaimed:
+				campInfo = "done"
+			case campHasFeasible:
+				campInfo = formatWatchMinutes(campRemaining)
+			default:
+				campInfo = fmt.Sprintf("%s, skipped", formatWatchMinutes(campRequired))
+			}
+
 			campNode := &TreeNode{
 				Label:    camp.Name,
 				Icon:     "📦",
+				Info:     campInfo,
 				Expanded: true,
 				Depth:    1,
 			}
@@ -505,6 +610,15 @@ func BuildTreeFromRewards(
 			gameNode.Children = append(gameNode.Children, campNode)
 		}
 
+		switch {
+		case !gameHasUnclaimed:
+			gameNode.Info = "done"
+		case !gameHasFeasible:
+			gameNode.Info = "skipped"
+		default:
+			gameNode.Info = formatWatchMinutes(gameGeneralMax + gameStreamerSum)
+		}
+
 		roots = append(roots, gameNode)
 	}
 
@@ -522,4 +636,6 @@ type RewardInfo struct {
 	Claimed        bool
 	CategoryID     int
 	CategoryName   string
+	Type           int
+	EndsAt         time.Time
 }

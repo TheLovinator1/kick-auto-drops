@@ -18,7 +18,14 @@ func main() {
 	// Parse CLI flags
 	modeStr := flag.String("mode", "streamer", "farming mode: streamer or general")
 	categoryID := flag.Int("category", 0, "filter drops by game category ID (0 = auto-detect from active campaigns, 13 = Rust)")
+	priorityStr := flag.String("priority", "", "comma-separated game/category IDs to farm first (e.g. 13,42)")
 	flag.Parse()
+
+	priority, err := tui.ParsePriority(*priorityStr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Invalid -priority: %v\n", err)
+		os.Exit(1)
+	}
 
 	// Determine farming mode
 	var mode tui.FarmingMode
@@ -60,7 +67,7 @@ func main() {
 	p := tea.NewProgram(&model, tea.WithAltScreen())
 
 	// Start the farming loop in a background goroutine
-	tui.RunFarming(ctx, client, logCh, p, mode, *categoryID)
+	tui.RunFarming(ctx, client, logCh, p, mode, *categoryID, priority)
 
 	// Run the TUI (blocks until quit)
 	if _, err := p.Run(); err != nil {

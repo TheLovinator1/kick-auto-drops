@@ -1,8 +1,10 @@
 package drops
 
 import (
+	"sync"
+	"time"
+
 	"kickautodrops/internal/kick"
-	"kickautodrops/internal/log"
 )
 
 // TrackedReward holds the state of a single reward during a session.
@@ -20,6 +22,7 @@ type TrackedReward struct {
 	Usernames      []string
 	CategoryID     int
 	CategoryName   string
+	EndsAt         time.Time // campaign end; zero when the API did not provide one
 }
 
 // StreamerTarget returned by CollectUsernames for the farming loop.
@@ -30,23 +33,26 @@ type StreamerTarget struct {
 	CategoryID      int // category of the campaign the target belongs to
 }
 
-// Manager holds in-memory state of all tracked rewards.
+// Manager holds in-memory state of all tracked rewards. It is safe for
+// concurrent use by the farming loop, WebSocket progress writers and the
+// background refresh goroutine.
 type Manager struct {
+	mu      sync.RWMutex
 	rewards []TrackedReward
 }
 
 // NewManager creates a Manager from the campaigns API response.
 func NewManager(campaigns *kick.CampaignsResponse) *Manager {
-	m := &Manager{}
+	return &Manager{rewards: rewardsFromCampaigns(campaigns)}
+}
+
+// rewardsFromCampaigns builds the initial state for every reward in active
+// campaigns. Expired campaigns and campaigns without a category are ignored.
+func rewardsFromCampaigns(campaigns *kick.CampaignsResponse) []TrackedReward {
+	var rewards []TrackedReward
 
 	for _, campaign := range campaigns.Data {
-		if campaign.Status == "expired" {
-			log.Printf("  \u23ed Skipping expired campaign: %s (ID: %s)\n", campaign.Name, campaign.ID)
-			continue
-		}
-
-		catID := campaign.Category.ID
-		if catID == 0 {
+		if campaign.Status == "expired" || campaign.Category.ID == 0 {
 			continue
 		}
 
@@ -69,8 +75,9 @@ func NewManager(campaigns *kick.CampaignsResponse) *Manager {
 				RequiredUnits:  reward.RequiredUnits,
 				RemainingUnits: reward.RequiredUnits,
 				Type:           2,
-				CategoryID:     catID,
+				CategoryID:     campaign.Category.ID,
 				CategoryName:   campaign.Category.Name,
+				EndsAt:         campaign.EndsAt,
 			}
 
 			if hasChannels {
@@ -78,9 +85,9 @@ func NewManager(campaigns *kick.CampaignsResponse) *Manager {
 				r.Usernames = usernames
 			}
 
-			m.rewards = append(m.rewards, r)
+			rewards = append(rewards, r)
 		}
 	}
 
-	return m
+	return rewards
 }
